@@ -5,7 +5,13 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 
-const DATA_DIR = path.join(__dirname, 'data');
+/* 数据目录：
+   - 开发模式：项目内 data/，方便直接调试现有数据
+   - 安装版（打包后）：代码在只读的 app.asar 里，必须写到系统用户数据目录
+     （即 %AppData%\EdgeTodo\data） */
+const DATA_DIR = app.isPackaged
+  ? path.join(app.getPath('userData'), 'data')
+  : path.join(__dirname, 'data');
 const TODOS_FILE = path.join(DATA_DIR, 'todos.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 
@@ -25,7 +31,7 @@ let uiScale = 1;           // 当前屏幕的统一缩放比例
 let barWin = null;
 let panelWin = null;
 let tray = null;
-let settings = { edge: 'top', offset: null, monitor: null, displayId: null, autoStart: true, openMode: 'hover', historyDays: 1 };
+let settings = { edge: 'top', offset: null, monitor: null, displayId: null, autoStart: true, openMode: 'hover', historyDays: 1, onTop: 'always', hotkey: 'Alt+Q', collapseOnBlur: true };
 let todos = [];
 const notifiedIds = new Set(); // 本次会话已提醒过的待办
 
@@ -150,6 +156,25 @@ function panelRect() {
   return { x, y, width: panelW, height: panelH };
 }
 
+/* ---------------- 悬浮窗模式 ----------------
+   always 最高置顶：压在包括全屏程序在内的所有窗口上
+   normal 不置顶：全屏游戏/视频时自然沉底，不打扰
+   hidden 隐藏长条：屏幕边缘不放东西，仅靠快捷键召唤面板 */
+function applyTopMode() {
+  const top = settings.onTop === 'always';
+  for (const w of [barWin, panelWin]) {
+    if (w && !w.isDestroyed()) w.setAlwaysOnTop(top, 'screen-saver');
+  }
+  if (settings.onTop === 'hidden' && barWin && !barWin.isDestroyed()) barWin.hide();
+}
+
+function showBar() {
+  if (!barWin || barWin.isDestroyed() || expanded || settings.onTop === 'hidden') return;
+  safeBounds(barWin, barRect());
+  send(barWin, 'dock', settings.edge);
+  barWin.showInactive();
+}
+
 /* ---------------- 窗口 ---------------- */
 function safeBounds(win, r) {
   if (!win || win.isDestroyed()) return;
@@ -177,11 +202,20 @@ function createWindows() {
   };
   barWin = new BrowserWindow({ ...opts, width: d.barL, height: d.barT });
   barWin.loadFile(path.join(__dirname, 'renderer', 'index.html'), { search: 'role=bar' });
-  barWin.setAlwaysOnTop(true, 'screen-saver');
 
   panelWin = new BrowserWindow({ ...opts, width: d.panelW, height: d.panelH });
   panelWin.loadFile(path.join(__dirname, 'renderer', 'index.html'), { search: 'role=panel' });
-  panelWin.setAlwaysOnTop(true, 'screen-saver');
+  applyTopMode();
+
+  // 面板失焦自动收起：切回游戏/其他窗口时缩回去（留 500ms 缓冲防误判）
+  panelWin.on('blur', () => {
+    if (!settings.collapseOnBlur) return;
+    setTimeout(() => {
+      if (!expanded || animating || !settings.collapseOnBlur) return;
+      if (panelWin.isDestroyed() || panelWin.isFocused()) return;
+      collapse();
+    }, 500);
+  });
 
   // 页面加载完再同步一次 zoom（Chromium 的 zoom 是按 origin 记的，两个窗口同源）
   for (const w of [barWin, panelWin]) {
@@ -195,7 +229,7 @@ function createWindows() {
   barWin.once('ready-to-show', () => {
     applyZoom();
     safeBounds(barWin, barRect());
-    barWin.showInactive();
+    if (settings.onTop !== 'hidden') barWin.showInactive();
     const d = dims();
     console.log(`[ui] 缩放 ${uiScale}（屏幕 ${workArea().width}×${workArea().height}）· 长条 ${d.barL}×${d.barT} · 面板 ${d.panelW}×${d.panelH}`);
   });
@@ -208,6 +242,7 @@ const within = (p, r, pad = 0) =>
 
 function startPolling() {
   setInterval(() => {
+    if (settings.onTop === 'hidden') { hoverTicks = 0; leaveSince = 0; return; }   // 隐藏长条时不做悬停逻辑，面板靠快捷键 + 失焦收起
     if (manualDrag) { hoverTicks = 0; return; }   // 手动拖动中，交给 drag:end 收尾
     if (animating || suppressUntil > Date.now()) { hoverTicks = 0; return; }
 
@@ -237,6 +272,7 @@ function expand(focus) {
   send(panelWin, 'panel', focus ? 'show-focus' : 'show');
   panelWin.showInactive();
   if (focus) panelWin.focus();
+  else if (settings.onTop !== 'always') { try { panelWin.moveTop(); } catch {} }  // 不置顶时悬停展开也要浮到最前
   barWin.hide();
   setTimeout(() => { animating = false; }, 280);
 }
@@ -252,9 +288,7 @@ function finishCollapse() {
   if (!expanded) return;
   expanded = false;
   panelWin.hide();
-  safeBounds(barWin, barRect());
-  send(barWin, 'dock', settings.edge);
-  barWin.showInactive();
+  showBar();   // 隐藏长条模式下收回去就什么都不显示
   animating = false;
 }
 
@@ -389,14 +423,52 @@ function finishPomo(completed) {
 /* ---------------- 待办数据 IPC ---------------- */
 ipcMain.handle('get-state', () => ({ edge: settings.edge, openMode: settings.openMode, historyDays: settings.historyDays }));
 ipcMain.handle('todos:list', () => todos);
+function publicSettings() {
+  return {
+    openMode: settings.openMode, historyDays: settings.historyDays,
+    onTop: settings.onTop, hotkey: settings.hotkey, collapseOnBlur: !!settings.collapseOnBlur
+  };
+}
 ipcMain.handle('settings:get', () => settings);
 ipcMain.handle('settings:set', (_e, patch) => {
   if (!patch || typeof patch !== 'object') return false;
   if (patch.openMode === 'hover' || patch.openMode === 'click') settings.openMode = patch.openMode;
   if ([1, 3, 7, 30].includes(patch.historyDays)) settings.historyDays = patch.historyDays;
+  if (typeof patch.collapseOnBlur === 'boolean') settings.collapseOnBlur = patch.collapseOnBlur;
+  if (['always', 'normal', 'hidden'].includes(patch.onTop)) {
+    settings.onTop = patch.onTop;
+    applyTopMode();
+    if (patch.onTop !== 'hidden') showBar();   // 从隐藏切回来，长条重新出现
+  }
   saveSettings();
-  send(panelWin, 'settings:changed', { openMode: settings.openMode, historyDays: settings.historyDays });
+  send(panelWin, 'settings:changed', publicSettings());
   return true;
+});
+
+// 改键捕获期间：先注销旧全局快捷键，避免按旧键反而把面板收起；结束后恢复
+ipcMain.on('hotkey:capture', (_e, on) => {
+  if (on) {
+    globalShortcut.unregisterAll();
+    // 把键盘焦点抢回面板：否则按键可能被别的窗口接走，捕获永远等不到
+    if (panelWin && !panelWin.isDestroyed()) panelWin.focus();
+  } else tryRegisterHotkey(settings.hotkey);
+});
+
+// 改召唤快捷键：注册成功才落库；失败回滚旧键并返回原因
+// （Electron 没有 isValidAccelerator，格式非法时 register 会直接抛错，tryRegisterHotkey 已兜住）
+ipcMain.handle('hotkey:set', (_e, accel) => {
+  if (typeof accel !== 'string' || !accel) return { ok: false, reason: '快捷键格式无效' };
+  const old = settings.hotkey;
+  globalShortcut.unregisterAll();
+  if (tryRegisterHotkey(accel)) {
+    settings.hotkey = accel;
+    saveSettings();
+    refreshTrayMenu();
+    send(panelWin, 'settings:changed', publicSettings());
+    return { ok: true };
+  }
+  tryRegisterHotkey(old);
+  return { ok: false, reason: `「${accel}」注册失败（无效或被其他程序占用），已保留原快捷键` };
 });
 
 ipcMain.handle('todos:add', (_e, { text, due, priority }) => {
@@ -446,15 +518,20 @@ ipcMain.on('panel:hidden', () => finishCollapse());
 function createTray() {
   const img = nativeImage.createFromPath(path.join(__dirname, 'icon.png')).resize({ width: 32 });
   tray = new Tray(img);
+  refreshTrayMenu();
+  tray.setToolTip('贴边待办');
+  tray.on('click', () => toggle(true));
+}
+
+function refreshTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
   const menu = Menu.buildFromTemplate([
-    { label: '展开 / 收起（Alt+Q）', click: () => toggle(true) },
+    { label: `展开 / 收起（${settings.hotkey || 'Alt+Q'}）`, click: () => toggle(true) },
     { type: 'separator' },
     { label: '开机自启', type: 'checkbox', checked: !!settings.autoStart, click: (mi) => setAutoStart(mi.checked) },
     { label: '退出', click: () => app.exit(0) }
   ]);
   tray.setContextMenu(menu);
-  tray.setToolTip('贴边待办');
-  tray.on('click', () => toggle(true));
 }
 
 function setAutoStart(on) {
@@ -468,9 +545,15 @@ function setAutoStart(on) {
   }
 }
 
+function tryRegisterHotkey(accel) {
+  if (!accel) return false;
+  try { return !!globalShortcut.register(accel, () => toggle(true)); } catch { return false; }
+}
+
 function registerShortcut() {
-  const ok = globalShortcut.register('Alt+Q', () => toggle(true));
-  if (!ok) console.warn('[edge-todo] Alt+Q 注册失败，可能被其他程序占用');
+  if (!tryRegisterHotkey(settings.hotkey || 'Alt+Q')) {
+    console.warn(`[edge-todo] 快捷键 ${settings.hotkey} 注册失败，可能被其他程序占用`);
+  }
 }
 
 /* ---------------- 启动 ---------------- */

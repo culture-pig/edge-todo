@@ -10,7 +10,10 @@ document.body.dataset.role = role;
 let todos = [];
 let pomoState = { running: false, remaining: 0, todoId: null };
 let view = 'list';   // 面板视图：list 待办 | history 历史 | settings 设置
-let uiSettings = { openMode: 'hover', historyDays: 1 };
+const DEFAULTS = { openMode: 'hover', historyDays: 1, onTop: 'always', hotkey: 'Alt+Q', collapseOnBlur: true };
+let uiSettings = { ...DEFAULTS };
+let hotkeyCapturing = false;   // 正在等待用户按下新快捷键
+let hotkeyError = '';          // 上次改键失败原因
 
 /* ---------------- 工具 ---------------- */
 function endOfToday() { const d = new Date(); d.setHours(23, 59, 59, 999); return d.getTime(); }
@@ -100,7 +103,29 @@ function initPanel() {
     $$('#prioPick .pr').forEach((x) => x.classList.toggle('on', x === b));
   });
   document.addEventListener('keydown', (e) => {
+    if (hotkeyCapturing) {
+      e.preventDefault();
+      if (e.key === 'Escape') { hotkeyCapturing = false; hotkeyError = ''; api.hotkeyCapture(false); render(); return; }
+      const acc = accelFromEvent(e);
+      if (acc) {
+        hotkeyCapturing = false;
+        api.hotkeySet(acc).then(
+          (r) => { hotkeyError = r && r.ok ? '' : (r && r.reason) || '改键失败'; render(); },
+          () => { hotkeyError = '改键请求未能送达主进程，请重启应用后重试'; render(); }
+        );
+      }
+      return;
+    }
     if (e.key === 'Escape' && e.target.tagName !== 'INPUT') api.collapse();
+  });
+
+  // 改键途中焦点被别的应用抢走（比如误按其全局快捷键）：自动取消捕获并恢复旧快捷键，避免僵尸捕获态
+  window.addEventListener('blur', () => {
+    if (!hotkeyCapturing) return;
+    hotkeyCapturing = false;
+    hotkeyError = '焦点被其他窗口抢走，已取消改键并恢复原快捷键';
+    api.hotkeyCapture(false);
+    render();
   });
 
   $('#btnHide').onclick = () => api.collapse();
@@ -114,8 +139,8 @@ function initPanel() {
   $('#tabList').onclick = () => { view = 'list'; render(); };
   $('#btnHistory').onclick = () => { view = 'history'; render(); };
   $('#btnSettings').onclick = () => { view = 'settings'; render(); };
-  api.settingsGet().then((s) => { uiSettings = { openMode: s.openMode || 'hover', historyDays: s.historyDays || 1 }; if (view === 'settings') render(); });
-  api.on('settings:changed', (s) => { uiSettings = s; if (view === 'settings') render(); });
+  api.settingsGet().then((s) => { uiSettings = { ...DEFAULTS, ...s }; if (view === 'settings') render(); });
+  api.on('settings:changed', (s) => { uiSettings = { ...DEFAULTS, ...s }; if (view === 'settings') render(); });
   // 历史剩余时间每分钟刷新
   setInterval(() => { if (view === 'history') render(); }, 60000);
   $('#list').addEventListener('click', onListClick);
@@ -131,6 +156,7 @@ function initPanel() {
       p.classList.remove('out'); p.classList.add('in');
       if (msg === 'show-focus') setTimeout(() => inp.focus(), 230);
     } else if (msg === 'hide') {
+      if (hotkeyCapturing) { hotkeyCapturing = false; hotkeyError = ''; api.hotkeyCapture(false); }  // 收起时结束改键，恢复旧快捷键
       p.classList.remove('in'); p.classList.add('out');
       setTimeout(() => api.hidden(), 300); // 动画播完通知主进程
     }
@@ -223,21 +249,66 @@ function fmtLeft(ms) {
   return `${Math.round(h / 24)} 天`;
 }
 
-/* 设置视图：展开方式 + 历史保留期 */
+/* 设置视图：悬浮模式 / 快捷键 / 展开方式 / 失焦收起 / 历史保留期 */
 function renderSettings(list) {
   const modeBtn = (m, label, desc) => `
     <button class="opt ${uiSettings.openMode === m ? 'on' : ''}" data-act="set-open" data-val="${m}">
       <b>${label}</b><i>${desc}</i>
     </button>`;
+  const topBtn = (m, label, desc) => `
+    <button class="opt ${uiSettings.onTop === m ? 'on' : ''}" data-act="set-top" data-val="${m}">
+      <b>${label}</b><i>${desc}</i>
+    </button>`;
   const dayBtn = (d) => `<button class="day ${uiSettings.historyDays === d ? 'on' : ''}" data-act="set-days" data-val="${d}">${d} 天</button>`;
+  const blurBtn = (on, label) => `
+    <button class="day ${!!uiSettings.collapseOnBlur === on ? 'on' : ''}" data-act="set-blur" data-val="${on ? '1' : '0'}">${label}</button>`;
+  const hkText = hotkeyCapturing ? '请按下新快捷键…（Esc 取消）' : (uiSettings.hotkey || 'Alt+Q');
   mount(list, `
     <div class="settings">
+      <div class="set-title">悬浮窗模式</div>
+      <div class="opt-row">${topBtn('always', '最高置顶', '压在所有窗口上，含全屏程序')}${topBtn('normal', '不置顶', '全屏游戏 / 观影时自然沉底')}</div>
+      <div class="opt-row">${topBtn('hidden', '隐藏长条', '边缘不挂任何东西，仅按快捷键召唤面板')}</div>
+      <div class="set-title">召唤快捷键</div>
+      <div class="hotkey-row">
+        <span class="hotkey-cur ${hotkeyCapturing ? 'cap' : ''}">${esc(hkText)}</span>
+        <button class="hk-btn" data-act="set-hotkey">${hotkeyCapturing ? '取消' : '修改'}</button>
+      </div>
+      <div class="hotkey-err ${hotkeyError ? 'bad' : ''}">${esc(hotkeyError || '支持 Ctrl / Alt / Shift / Win 组合键，或单独的 F1–F12')}</div>
       <div class="set-title">展开方式</div>
       <div class="opt-row">${modeBtn('hover', '悬停出现', '鼠标停在长条上自动展开')}${modeBtn('click', '点击出现', '点击长条中央圆点展开')}</div>
+      <div class="set-title">失焦自动收起</div>
+      <div class="day-row">${blurBtn(true, '开')}${blurBtn(false, '关')}</div>
+      <div class="set-note">面板打开时切去别的窗口，半秒后自动缩回；再按一次快捷键或按 Esc 也能收起</div>
       <div class="set-title">历史保留期</div>
       <div class="day-row">${[1, 3, 7, 30].map(dayBtn).join('')}</div>
       <div class="set-note">每条待办从完成时刻起独立计时，到期自动删除</div>
     </div>`);
+}
+
+/* 把按键事件转成 Electron Accelerator；不满足「有修饰键」或「独立功能键」时返回 null */
+function accelFromEvent(e) {
+  const mods = [];
+  if (e.ctrlKey) mods.push('Ctrl');
+  if (e.altKey) mods.push('Alt');
+  if (e.shiftKey) mods.push('Shift');
+  if (e.metaKey) mods.push('Super');
+  let key = '';
+  const m = /^Key([A-Z])$/.exec(e.code) || /^Digit(\d)$/.exec(e.code) || /^(F(?:[1-9]|1[0-2]))$/.exec(e.code);
+  if (m) key = m[1];
+  else if (e.code === 'Space') key = 'Space';
+  else if (e.code === 'Minus') key = '-';
+  else if (e.code === 'Equal') key = '=';
+  else if (e.code === 'BracketLeft') key = '[';
+  else if (e.code === 'BracketRight') key = ']';
+  else if (e.code === 'Backslash') key = '\\';
+  else if (e.code === 'Semicolon') key = ';';
+  else if (e.code === 'Comma') key = ',';
+  else if (e.code === 'Period') key = '.';
+  else if (e.code === 'Slash') key = '/';
+  else if (e.code === 'Backquote') key = '`';
+  if (!key) return null;
+  if (!mods.length && !/^F\d+$/.test(key)) return null;   // 裸字母数字太容易误触，F 键可以单独用
+  return [...mods, key].join('+');
 }
 
 function row(t) {
@@ -298,6 +369,13 @@ function onListClick(e) {
   else if (act === 'prio') api.update(id, { priority: btn.dataset.val });
   else if (act === 'set-open') api.settingsSet({ openMode: btn.dataset.val });
   else if (act === 'set-days') api.settingsSet({ historyDays: +btn.dataset.val });
+  else if (act === 'set-top') api.settingsSet({ onTop: btn.dataset.val });
+  else if (act === 'set-blur') api.settingsSet({ collapseOnBlur: btn.dataset.val === '1' });
+  else if (act === 'set-hotkey') {
+    hotkeyCapturing = !hotkeyCapturing; hotkeyError = '';
+    api.hotkeyCapture(hotkeyCapturing);   // 捕获期间临时注销旧快捷键
+    render();
+  }
   else if (act === 'clear-history') todos.filter((t) => t.done).forEach((t) => api.remove(t.id));
   else if (act === 'snooze') {
     const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0);

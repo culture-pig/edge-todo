@@ -19,9 +19,34 @@
     "transparent-window"
   ],
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "icon": "if not exist build mkdir build && png-to-ico icon.png > build\\icon.ico",
+    "app": "electron-builder --win --dir",
+    "setup": "node scripts/iscc.js",
+    "dist": "npm run icon && npm run app && npm run setup"
+  },
+  "build": {
+    "productName": "EdgeTodo",
+    "appId": "com.sunpigig.edge-todo",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**",
+      "icon.png"
+    ],
+    "asar": true,
+    "win": {
+      "target": "dir",
+      "icon": "build/icon.ico"
+    }
   },
   "devDependencies": {
-    "electron": "^45.1.0"
+    "electron": "^45.1.0",
+    "electron-builder": "^26.18.0",
+    "png-to-ico": "^3.0.2"
   }
 }

@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld('api', {
   state: () => ipcRenderer.invoke('get-state'),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (patch) => ipcRenderer.invoke('settings:set', patch),
+  hotkeySet: (accel) => ipcRenderer.invoke('hotkey:set', accel),
+  hotkeyCapture: (on) => ipcRenderer.send('hotkey:capture', on),
   list: () => ipcRenderer.invoke('todos:list'),
   add: (t) => ipcRenderer.invoke('todos:add', t),
   toggle: (id) => ipcRenderer.invoke('todos:toggle', id),
